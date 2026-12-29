@@ -6,12 +6,12 @@ import streamlit as st
 from PyPDF2 import PdfReader
 from io import BytesIO
 from langchain_groq import ChatGroq
-from langchain.schema import AIMessage, HumanMessage
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema.output_parser import StrOutputParser
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 import time
 import requests
@@ -22,6 +22,7 @@ from agno.agent import Agent
 from agno.models.google import Gemini
 from agno.tools.duckduckgo import DuckDuckGoTools
 from agno.media import Image as AgnoImage
+from ddgs import DDGS
 
 load_dotenv()
 
@@ -40,7 +41,7 @@ if not GOOGLE_API_KEY:
 
 # Initialize the Medical Image Analysis Agent
 medical_agent = Agent(
-    model=Gemini(id="gemini-2.0-flash-exp"),
+    model=Gemini(id="gemini-3.6-flash"),
     tools=[DuckDuckGoTools()],
     markdown=True
 )
@@ -251,11 +252,12 @@ class HealthReportAnalyzer:
     def __init__(self):
         self.llm = ChatGroq(
             temperature=0.3,
-            model_name="llama3-8b-8192",
-            groq_api_key=os.getenv("GROQ_API_KEY")
+            model_name="openai/gpt-oss-20b",
+            groq_api_key=os.getenv("GROQ_API_KEY"),
+            max_retries=6  # wait and retry on free-tier rate limits
         )
         self.embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/embedding-001",
+            model="models/gemini-embedding-001",
             google_api_key=os.getenv("GOOGLE_API_KEY")
         )
         self.text_splitter = RecursiveCharacterTextSplitter(
@@ -420,7 +422,8 @@ class HealthReportAnalyzer:
             if not chunks:
                 raise ValueError("No text chunks were created from the document")
 
-            self.vectorstore = await FAISS.afrom_texts(
+            self.vectorstore = await asyncio.to_thread(
+                FAISS.from_texts,
                 texts=chunks,
                 embedding=self.embeddings,
                 normalize_L2=True
@@ -465,7 +468,8 @@ class HealthReportAnalyzer:
                 try:
                     # Get relevant context
                     if self.vectorstore is not None:
-                        relevant_docs = await self.vectorstore.asimilarity_search(
+                        relevant_docs = await asyncio.to_thread(
+                            self.vectorstore.similarity_search,
                             agent_name,
                             k=3
                         )
@@ -482,7 +486,7 @@ class HealthReportAnalyzer:
                     )
                     
                     # Get response and apply formatting for positive_analyzer
-                    response = await agent.ainvoke({"input": augmented_text})
+                    response = await asyncio.to_thread(agent.invoke, {"input": augmented_text})
                     if agent_name == 'positive_analyzer':
                         response = self._format_findings(response)
                     
@@ -526,7 +530,8 @@ class HealthReportAnalyzer:
         """Generate chat response using RAG"""
         try:
             if self.vectorstore is not None:
-                relevant_chunks = await self.vectorstore.asimilarity_search(
+                relevant_chunks = await asyncio.to_thread(
+                    self.vectorstore.similarity_search,
                     query,
                     k=3
                 )
@@ -547,7 +552,7 @@ class HealthReportAnalyzer:
             
             chain = chat_prompt | self.llm | StrOutputParser()
             
-            response = await chain.ainvoke({
+            response = await asyncio.to_thread(chain.invoke, {
                 "query": query,
                 "context": full_context
             })
@@ -576,7 +581,7 @@ class HealthReportAnalyzer:
             
             chain = extract_prompt | self.llm | StrOutputParser()
             
-            conditions_text = await chain.ainvoke({"report": report_text})
+            conditions_text = await asyncio.to_thread(chain.invoke, {"report": report_text})
             
             # Split by newlines and clean up
             conditions = [
@@ -594,17 +599,24 @@ class HealthReportAnalyzer:
         try:
             search_results = []
             
-            for condition in abnormal_conditions:
+            for condition in abnormal_conditions[:5]:
                 search_query = f"evidence based diet recommendations for {condition}"
                 
-                # Simulate web search results
-                search_result = f"### Diet Information for {condition}\n"
-                search_result += "Based on recent medical research:\n"
-                search_result += "- Recommended foods: [would be populated from actual search]\n"
-                search_result += "- Foods to avoid: [would be populated from actual search]\n"
-                search_result += "- Recent studies suggest: [would be populated from actual search]\n\n"
+                try:
+                    hits = await asyncio.to_thread(
+                        lambda: list(DDGS().text(search_query, max_results=3))
+                    )
+                except Exception:
+                    continue  # skip this condition if the search fails
                 
-                search_results.append(search_result)
+                if hits:
+                    lines = [f"- {h['title']}: {h['body']} ({h['href']})" for h in hits]
+                    search_results.append(
+                        f"### Diet Information for {condition}\n" + "\n".join(lines)
+                    )
+            
+            if not search_results:
+                return "No web results were available. Do not cite any research."
             
             return "\n".join(search_results)
         except Exception as e:
@@ -645,7 +657,7 @@ class HealthReportAnalyzer:
             
             chain = diet_prompt | self.llm | StrOutputParser()
             
-            diet_plan = await chain.ainvoke({"conditions": "\n".join(conditions)})
+            diet_plan = await asyncio.to_thread(chain.invoke, {"conditions": "\n".join(conditions)})
             
             agent_status.update_status(
                 'diet_planner',
@@ -690,7 +702,7 @@ class HealthReportAnalyzer:
             
             chain = combined_prompt | self.llm | StrOutputParser()
             
-            final_diet_plan = await chain.ainvoke({
+            final_diet_plan = await asyncio.to_thread(chain.invoke, {
                 "diet_plan": diet_plan,
                 "web_results": web_results
             })
@@ -714,6 +726,7 @@ class HealthReportAnalyzer:
 
 def analyze_medical_image(image_path):
     """Processes and analyzes a medical image using AI."""
+    temp_path = "temp_resized_image.png"
     try:
         # Open and resize image
         image = PILImage.open(image_path)
@@ -724,7 +737,6 @@ def analyze_medical_image(image_path):
         resized_image = image.resize((new_width, new_height))
 
         # Save resized image
-        temp_path = "temp_resized_image.png"
         resized_image.save(temp_path)
 
         # Create AgnoImage object
@@ -850,6 +862,9 @@ def main():
     if 'analysis_mode' not in st.session_state:
         st.session_state.analysis_mode = 'report'  # Default to report analysis
     
+    # A placeholder saved from a previous rerun cannot be reused
+    st.session_state.agent_status.sidebar_placeholder = None
+    
     # Sidebar
     with st.sidebar:
         st.title("🏥 Health Analysis System")
@@ -879,7 +894,7 @@ def main():
                             pdf_reader = PdfReader(uploaded_file)
                             text = ""
                             for page in pdf_reader.pages:
-                                text += page.extract_text()
+                                text += page.extract_text() or ""
                         else:
                             text = uploaded_file.getvalue().decode()
                         
@@ -1051,7 +1066,7 @@ def main():
                 handle_chat_input()
     else:
         # Image analysis display
-        if 'image_analysis_result' in st.session_state and 'image_uploader' in st.session_state:
+        if 'image_analysis_result' in st.session_state and st.session_state.get('image_uploader'):
             # Create two columns with different widths
             col1, col2 = st.columns([1, 2])
             
