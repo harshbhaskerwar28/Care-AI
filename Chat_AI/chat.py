@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import asyncio
 import aiohttp
 from typing import Dict, List, Optional, Union
@@ -9,12 +10,12 @@ from PIL import Image
 from PyPDF2 import PdfReader
 import streamlit as st
 from langchain_groq import ChatGroq
-from langchain.schema import AIMessage, HumanMessage, SystemMessage
-from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain.schema.output_parser import StrOutputParser
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 import time
 import json
@@ -65,7 +66,7 @@ class DocumentProcessor:
         """Initialize Google AI embeddings"""
         try:
             self.embeddings = GoogleGenerativeAIEmbeddings(
-                model="models/embedding-001",
+                model="models/gemini-embedding-001",
                 google_api_key=os.getenv("GOOGLE_API_KEY")
             )
         except Exception as e:
@@ -254,7 +255,7 @@ class DietAgent:
     def __init__(self):
         self.llm = ChatGroq(
             temperature=0.3,
-            model_name="llama3-8b-8192",
+            model_name="openai/gpt-oss-20b",
             groq_api_key=os.getenv("GROQ_API_KEY")
         )
         self._initialize_prompt()
@@ -301,7 +302,7 @@ Keep each suggestion under 5 words. Total response must be under 50 words."""
                 
             start_time = time.time()
             
-            response = await self.agent.ainvoke({
+            response = await asyncio.to_thread(self.agent.invoke, {
                 "input": query,
                 "context": context,
                 "query": query,
@@ -310,7 +311,9 @@ Keep each suggestion under 5 words. Total response must be under 50 words."""
             
             # Try to parse JSON response
             try:
-                diet_data = json.loads(response)
+                # The model may wrap the JSON in code fences or extra text
+                match = re.search(r"\{.*\}", response, re.DOTALL)
+                diet_data = json.loads(match.group(0) if match else response)
                 diet_plan = DietPlan(
                     breakfast=diet_data.get("breakfast", "Oatmeal with fruits"),
                     lunch=diet_data.get("lunch", "Grilled chicken salad"),
@@ -345,7 +348,7 @@ class HealthcareAgent:
     def __init__(self):
         self.llm = ChatGroq(
             temperature=0.3,
-            model_name="llama3-8b-8192",
+            model_name="openai/gpt-oss-20b",
             groq_api_key=os.getenv("GROQ_API_KEY")
         )
         self.chat_history = []
@@ -597,7 +600,7 @@ For simple queries (like greetings), respond in one short sentence."""
         start_time = time.time()
         
         try:
-            response = await self.agents[agent_name].ainvoke({
+            response = await asyncio.to_thread(self.agents[agent_name].invoke, {
                 "input": query,
                 "context": context,
                 "query": query,
@@ -640,7 +643,7 @@ For simple queries (like greetings), respond in one short sentence."""
 
             start_time = time.time()
             
-            synthesis_response = await self.agents['synthesis_agent'].ainvoke({
+            synthesis_response = await asyncio.to_thread(self.agents['synthesis_agent'].invoke, {
                 "input": query,
                 "context": context,
                 "query": query,
@@ -789,7 +792,7 @@ def main():
                     diet_plan = message['content']['diet_plan']
                     st.markdown(f"""
                         <div class="diet-plan-popup">
-                            <div class="diet-plan-title">🍽️ Diet Plan for Kidney Stone</div>
+                            <div class="diet-plan-title">🍽️ Suggested Diet Plan</div>
                             <div class="diet-plan-item">🍳 <b>Breakfast:</b> {diet_plan.breakfast}</div>
                             <div class="diet-plan-item">🥗 <b>Lunch:</b> {diet_plan.lunch}</div>
                             <div class="diet-plan-item">🍲 <b>Dinner:</b> {diet_plan.dinner}</div>
@@ -839,7 +842,7 @@ def main():
                         diet_plan = responses['diet_plan']
                         st.markdown(f"""
                             <div class="diet-plan-popup">
-                                <div class="diet-plan-title">🍽️ Diet Plan for Kidney Stone</div>
+                                <div class="diet-plan-title">🍽️ Suggested Diet Plan</div>
                                 <div class="diet-plan-item">🍳 <b>Breakfast:</b> {diet_plan.breakfast}</div>
                                 <div class="diet-plan-item">🥗 <b>Lunch:</b> {diet_plan.lunch}</div>
                                 <div class="diet-plan-item">🍲 <b>Dinner:</b> {diet_plan.dinner}</div>
