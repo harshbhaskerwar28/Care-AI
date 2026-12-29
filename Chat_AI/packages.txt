@@ -1,4 +1,1 @@
-poppler-utils
 tesseract-ocr
-Tesseract
-tesseract
